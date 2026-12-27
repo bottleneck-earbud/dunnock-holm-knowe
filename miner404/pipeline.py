@@ -127,13 +127,12 @@ LIGHT_NEED = 4500
 RESCUE_POINTED = 4
 RESCUE_TRIES = 24
 LATE_ASK = 1024
-LAST_CALL = (SOL, "high")
-LAST_NEED, LAST_MAX, LAST_TIMES = 9000, 14000, 1
 LATE_SAFETY = 0.015
 LATE_ASK_SAFETY = 0.006
 KNOWN_SAFETY, KNOWN_SPARE, KNOWN_RATE = 0.003, 600, 0.46
 LA_CAP = 8000
 WIDE_PHOTO = 1200
+AHEAD_STEP, AHEAD_EDIT, AHEAD_RATE, AHEAD_FIRST, AHEAD_SECOND = 4, 7000, 0.45, 1200, 2600
 EDIT_FROM = 7
 EDIT_CHARS = 40000
 WIDE_ROUND_COST = {("gpt-6.2-sol", "xhigh"): (3700, 14700), ("gpt-6.2-sol", "high"): (2000, 14700), ("gpt-6.2-sol", "max"): (22700, 14700),
@@ -904,7 +903,7 @@ class Pipeline:
                 self.slant_routed = True
         except Exception:
             pass
-        self.library = with_library(image)
+        self.library = True
         if self.library:
             self.instructions = self.instructions + prompts.FAC_DOC
         self.astra_cap = ASTRA_MAX_OUTPUT
@@ -912,10 +911,10 @@ class Pipeline:
         self.heavy = 0
         self.late = False
         self.late_seen: tuple[int, int] | None = None
+        self.round_seen: tuple[int, int, int, int] | None = None
         self.lean_free = False
         self.camera_degrees: int | None = None
         self.camera_asked = False
-        self.last, self.last_used = False, 0
         self.full_used = False
         self.gate_estimate = None
         self.rewrite_usage = {}
@@ -1049,13 +1048,20 @@ class Pipeline:
         need = min(LATE_NEED, int(len(module.raw) / MODULE_CHARS_PER_TOKEN) + LATE_THINKING)
         return min(ASTRA_MAX_OUTPUT, int(left // weights["output_credits_per_token"])), need
 
-    def last_room(self, module: Candidate) -> int:
-        """Output cap for the closing parts step by LAST_CALL, after its two gate asks and the held LP call."""
-        weights = PRICING["models"][LAST_CALL[0]]
-        tokens = 0.4162 * (len(self.instructions) + len(module.raw) + 6500) + 1000 * (5 + len(self.closeup)) + 1500
-        left = (CREDIT_LIMIT * (1 - SAFETY) - self.end_reserve - self.budget.credits - self.lean_hold()
-                - 2 * worst_case(SOL, 900, 3, LATE_ASK) - tokens * weights["input_credits_per_token"])
-        return int(left // weights["output_credits_per_token"])
+    def short_ahead(self, step: Step, index: int, module: Candidate) -> bool:
+        """True for the last full round on a wide photo when a second edit by LATE will fit only without this round.
+        Costs are counted from the tokens the round before it really used."""
+        if (index != AHEAD_STEP or not self.plan.full or not step.rewrites or step.rewrites[0][0] != SOL or not self.wide_photo()
+                or self.round_seen is None or self.round_seen[0] != index):
+            return False
+        _, inp, out, thought = self.round_seen
+        asks = 2 * worst_case(SOL, 900, 3, LATE_ASK)
+        gate = 2 * self.gate_estimate if self.gate_estimate else asks
+        this = call_credits(SOL, inp, out) + gate
+        first = call_credits(LATE, inp + AHEAD_FIRST, int(AHEAD_EDIT + AHEAD_RATE * (out - thought))) + gate
+        second = call_credits(LATE, inp + AHEAD_SECOND, LIGHT_NEED) + asks
+        left = CREDIT_LIMIT * (1 - KNOWN_SAFETY) - self.end_reserve - self.budget.credits - first - second
+        return left - this < 0 <= left
 
     def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
         """Rounds before LATE_FIRST follow the full schedule. After them come edits by LATE while the credits allow one.
@@ -1071,11 +1077,6 @@ class Pipeline:
                     edit = base[index] if cap >= need else replace(base[index], rewrites=())
                     if again and LIGHT_NEED <= cap and base[index].rewrites and (cap < need or not with_library(self.image)):
                         edit = replace(base[index], rewrites=((LATE, "medium"),), fallback=None)
-                    elif again and cap < need and self.last_used < LAST_TIMES and base[index].rewrites:
-                        room = self.last_room(module)
-                        if room >= LAST_NEED:
-                            self.last, self.last_used, self.late_cap = True, self.last_used + 1, min(room, LAST_MAX)
-                            edit = replace(base[index], rewrites=(LAST_CALL,), fallback=None)
                     return [edit, *(replace(step, rewrites=()) for step in base[index + 1:])]
                 self.plan, self.full_used = replace(self.plan, steps=self.plan.full, full=()), True
                 base = list(self.plan.steps)
@@ -1399,6 +1400,9 @@ class Pipeline:
                 raise CallFailed(f"call {call.request_id}: reply without usage")
             if call.model == LATE and hasattr(call, "raw_chars"):
                 self.late_seen = (int(usage.input_tokens), call.raw_chars)
+            if call.model == SOL and REWRITE_BASE <= call.request_id < REWRITE_BASE * (LATE_FIRST + 1):
+                thought = int(getattr(getattr(usage, "output_tokens_details", None), "reasoning_tokens", 0) or 0)
+                self.round_seen = (call.request_id // REWRITE_BASE, int(usage.input_tokens), int(usage.output_tokens), thought)
             if result.status == "incomplete" and getattr(result.incomplete_details, "reason", None) == "max_output_tokens":
                 self.capped.add(call.request_id)
                 if hasattr(call, "oc_kind"):
@@ -1406,9 +1410,6 @@ class Pipeline:
             elif hasattr(call, "oc_kind") and call.model == SOL and call.effort != "max":
                 self.oc_prev[call.oc_kind] = int(getattr(usage, "output_tokens", 0) or 0)
             if result.status != "completed" and call.model == LATE and call.request_id in self.capped and patch.finished_lines(result.output_text):
-                return result
-            if (result.status != "completed" and self.last and call.model == SOL and getattr(call, "oc_kind", "") == "patch"
-                    and call.request_id in self.capped and patch.blocks(result.output_text)):
                 return result
             return result if result.status == "completed" else None
         except APIConnectionError as error:
@@ -1499,9 +1500,6 @@ class Pipeline:
         if LOW_BUDGET:
             call.reserve_output = sized_output(model, effort, patch_edit, len(parent.raw) / MODULE_CHARS_PER_TOKEN,
                                                call.max_output_tokens)
-        if self.last:
-            call.max_output_tokens = min(call.max_output_tokens, self.late_cap)
-            call.reserve_output = call.max_output_tokens
         return call
 
     def vertex_call(self, request_id: int, raw: str, count: int) -> Call:
@@ -1640,8 +1638,6 @@ class Pipeline:
                     results[index] = saved
                     waiting += calls[index].asks
                     rejected.remove(item)
-        if self.last and bases is not None:
-            rejected = [item for item in rejected if calls[item[0]].model != SOL or calls[item[0]].request_id not in self.capped]
         if self.renderer.over(CHAIN_ROOM) or self.renderer.tired:
             rejected = []
         repairs = [
@@ -1862,6 +1858,8 @@ class Pipeline:
             if index:
                 steps[index:] = self.fit_rest(list(routed), index, survivors[0])
             step = steps[index]
+            if self.short_ahead(step, index, survivors[0]):
+                step = replace(step, rewrites=())
             first_notes = self.gate_notes if index == 0 and plan.draft_review else None
             try:
                 survivors = self.advance(pool, survivors, step, index)
@@ -2238,7 +2236,7 @@ class Pipeline:
                 if step.fallback and not (self.fits(call, tuple(held), asks) and self.fits_hard(call, tuple(full))):
                     call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch)
                 if LOW_BUDGET:
-                    floor = LAST_NEED if self.last else TC_FLOOR_PATCH if step.patch else TC_FLOOR
+                    floor = TC_FLOOR_PATCH if step.patch else TC_FLOOR
                     while (floor < call.max_output_tokens
                            and not (self.fits(call, tuple(held), asks) and self.fits_hard(call, tuple(full)))):
                         call.max_output_tokens = max(floor, call.max_output_tokens - 1000)
@@ -2611,3 +2609,114 @@ def _light(raw: str) -> bool:
         return False
     cost = geocost.geometry_work(raw)
     return cost is None or cost.ms < geocost.LIMIT_MS
+
+
+PAIR_LABEL = ("Evidence for the two comparison notes only. Top row: first camera, Model 1 then Model 2. Bottom row: second camera, "
+              "Model 1 then Model 2. The numbers switch between rows as in the notes. The target is unchanged.")
+
+
+def pair_sheet(shots: Sequence[bytes]) -> bytes:
+    sheet = Image.new("RGB", (808, 808), (128, 128, 128))
+    for i, source in enumerate(shots):
+        tile = Image.open(io.BytesIO(source)).convert("RGB")
+        sheet.paste(tile.resize((400, 400), Image.Resampling.LANCZOS), (408 * (i % 2), 408 * (i // 2)))
+    out = io.BytesIO()
+    sheet.save(out, "JPEG", quality=92)
+    return out.getvalue()
+
+
+class PairPipeline(Pipeline):
+    """Late edits on 1328 px photos may also see the two versions that the comparison notes talk about."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.pair_shots: list[bytes] = []
+        self.pair_raw: str | None = None
+        self.show_pair = False
+        self.pair_on = not with_library(self.image)
+        self.decisive = self.last_light = False
+        self.position = 0
+        self.short_id: int | None = None
+
+    def judge_pair(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, *args: Any, **kwargs: Any) -> bool:
+        kept = super().judge_pair(pool, parent, child, request_id, *args, **kwargs)
+        if (self.pair_on and 9050 <= request_id <= 9150 and request_id % 10 == 0 and self.gate_notes
+                and len(parent.shots) >= 2 and len(child.shots) >= 2):
+            self.pair_shots = [parent.shots[0], child.shots[0], child.shots[1], parent.shots[1]]
+            self.pair_raw = (child if kept else parent).raw
+        return kept
+
+    def late_room(self, module: Candidate) -> tuple[int, int]:
+        cap, need = super().late_room(module)
+        self.show_pair = False
+        if not self.pair_on:
+            return cap, need
+        ready = bool(self.gate_notes) and self.pair_raw == module.raw
+        if not self.decisive:
+            if self.last_light:
+                return 0, need
+            if ready and self.late and self.position >= LATE_FIRST + 2 and LIGHT_NEED <= cap < need:
+                lower = cap - int(worst_case(LATE, 300, 1, 0) // PRICING["models"][LATE]["output_credits_per_token"])
+                if lower >= LIGHT_NEED:
+                    self.show_pair = self.last_light = True
+                    return lower, need
+            return cap, need
+        if ready and self.late and self.late_seen is not None:
+            self.show_pair = True
+        elif ready and not self.late:
+            held = self.end_reserve
+            try:
+                self.end_reserve += worst_case(LATE, 300, 1, 0)
+                lower, _ = super().late_room(module)
+            finally:
+                self.end_reserve = held
+            if lower >= need:
+                self.show_pair = True
+                return lower, need
+        return cap, need
+
+    def rewrite_call(self, request_id: int, model: str, effort: str, parent: Candidate, *args: Any, **kwargs: Any) -> Call:
+        call = super().rewrite_call(request_id, model, effort, parent, *args, **kwargs)
+        if (self.show_pair and model == LATE and 600 <= request_id <= 1600 and request_id % 100 == 0
+                and parent.raw == self.pair_raw and len(self.pair_shots) == 4):
+            try:
+                url = data_url(pair_sheet(self.pair_shots))
+            except Exception:
+                return call
+            call.content[-1:-1] = [{"type": "input_text", "text": PAIR_LABEL}, {"type": "input_image", "image_url": url, "detail": "high"}]
+        if request_id == self.short_id:
+            text = call.content[-1].get("text", "")
+            start, end = text.find("Compare them with the target and fix what differs"), text.find("<<<<<<< LINES")
+            if 0 <= start < end:
+                call.content[-1]["text"] = text[:start] + SHORT_EDIT + text[end:]
+        return call
+
+    def run_stage(self, pool: ThreadPoolExecutor, calls: list[Call]) -> list[Response | None]:
+        answers = super().run_stage(pool, calls)
+        if self.pair_on and [call.request_id for call in calls] == [9050, 9051]:
+            self.decisive = False
+            try:
+                one, two = [json.loads(answer.output_text) for answer in answers]
+                self.decisive = (float(one["penalty_1"]) - float(one["penalty_2"])
+                                 != float(two["penalty_1"]) - float(two["penalty_2"]))
+            except (AttributeError, TypeError, ValueError, KeyError):
+                pass
+        return answers
+
+    def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
+        self.position = index
+        plan = super().fit_rest(base, index, module)
+        if (self.pair_on and self.late and self.late_seen and not plan[0].rewrites and base[index].rewrites
+                and 2100 <= self.late_cap < LIGHT_NEED and self.short_id is None):
+            self.short_id = REWRITE_BASE * (index + 1)
+            self.late_cap -= 100
+            plan[0] = replace(base[index], rewrites=((LATE, "medium"),), fallback=None)
+        return plan
+
+
+SHORT_EDIT = ("This short edit has room for one correction. Choose one conspicuous mismatch that the target and renders clearly confirm. "
+              "Correct it locally in one or two small self-contained line blocks. Preserve other parts. Give one short bullet then the "
+              "complete blocks. Finish the first block before any optional refinement.\n")
+
+
+Pipeline = PairPipeline
